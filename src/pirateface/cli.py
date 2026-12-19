@@ -440,6 +440,12 @@ def _main():
     )
     w.add_argument("--once", action="store_true", help="take one job and exit")
     w.add_argument(
+        "--allowance",
+        action="store_true",
+        help="show whether this account can claim work right now and exit; no lease is taken, no worker starts",
+    )
+    w.add_argument("--json", action="store_true", help="with --allowance: print the site's answer as JSON")
+    w.add_argument(
         "--hashing-threads",
         type=_hashing_threads,
         default=1,
@@ -575,6 +581,12 @@ def _main():
         return origin.run(args)
 
     if args.cmd == "work":
+        if args.json and not args.allowance:
+            sys.exit("error: --json requires --allowance")
+        if args.allowance:
+            from pirateface.work import allowance
+
+            return allowance.run(args)
         from pirateface import work
 
         return work.run(args)

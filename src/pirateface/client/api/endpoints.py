@@ -335,3 +335,11 @@ def my_torrents(key):
 def restore(key, data):
     """POST raw .torrent bytes to /api/torrents/restore. Returns (HTTP status, JSON answer)."""
     return post(key, "/api/torrents/restore", data, 60, "application/x-bittorrent")
+
+
+def work_allowance(key, timeout=15):
+    """This account's work allowance (GET /api/work/allowance): canClaim, reason, active and maximum
+    leases, completedToday, resetsAt, cooldown and the rolling-window counts. None if the site did not
+    answer (key rejected or unreachable). The request has no side effects."""
+    answer = _get_json("/api/work/allowance", timeout, key)
+    return answer if isinstance(answer, dict) else None

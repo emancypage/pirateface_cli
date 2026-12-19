@@ -20,6 +20,7 @@ from pirateface.client.api.endpoints import (
     torrent_status,
     trackers,
     upgrade,
+    work_allowance,
 )
 from pirateface.client.api.models import LicenseRequired, SiteAnswer, Status, Unreachable, Unreadable
 from pirateface.client.api.transport import (
@@ -66,4 +67,5 @@ __all__ = [
     "torrent_status",
     "trackers",
     "upgrade",
+    "work_allowance",
 ]
