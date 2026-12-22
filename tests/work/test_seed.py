@@ -229,6 +229,15 @@ class SeedWhatIsBuilt(unittest.TestCase):
                 self.assertEqual(len(self.submitted), before + 1)
                 self.assertEqual([path for path in self.fleet.rglob("*") if path.stat().st_size > MIB // 4], [])
 
+    def test_a_saved_job_over_a_lower_max_size_is_given_back_and_the_next_is_built(self):
+        self.fleet.mkdir()
+        lane = builder._lane(SimpleNamespace(name=None), self.fleet)
+        files = [{"path": "a", "size": 2 << 30}]
+        state.save({"repoId": "org/big", "revision": "abc123", "leaseId": "saved", "files": files}, lane)
+        self.smart_seed(Plan(MIB, 0, (), ()), max_size=1)
+        self.assertEqual(self.asked[0], {"leaseId": "saved", "release": True})
+        self.assertEqual(self.held(), self.expected())
+
     def test_ctrl_c_during_a_build_gives_the_lease_back_and_keeps_the_progress(self):
         with patch.object(source, "_open", side_effect=KeyboardInterrupt):
             self.smart_seed(Plan(MIB, 0, (), ()))

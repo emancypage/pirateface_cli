@@ -13,6 +13,7 @@ import time
 from types import SimpleNamespace
 
 from pirateface import ui
+from pirateface._internal.skip import kept_files
 from pirateface.client import api
 from pirateface.config import API
 from pirateface.fleet import store
@@ -25,7 +26,7 @@ from pirateface.work.runner.jobs import _release
 BUILD_SHARE = 0.25  # the most of --budget that built models may take: they are never removed automatically
 HOLD_SECONDS = 2 * 3600  # how long downloads leave that share free after the last model that was kept
 DEFAULT_MAX_BYTES = 500 << 30  # the site's own limit for a job when the request names none
-EXIT_SECONDS = 4  # the most one try to give a lease back may take: docker stop kills after 10
+EXIT_SECONDS = 4  # how long a stop waits for the answer to a job request: docker stop kills after 10
 
 
 def _lane(args, fleet_dir):
@@ -88,6 +89,12 @@ class Builder:
         if self.loop is None:
             saved = state.load(self.name)
             self.leased = saved["job"] if saved else self.leased
+            if saved and self.max_size and not saved.get("submission"):
+                size = sum(f.get("size") or 0 for f in kept_files(saved["job"]["files"]))
+                if size > self.max_size:
+                    self._say(f"[pirateface] smart-seed: giving back {saved['job']['repoId']}: it is over --max-size")
+                    self._give_back()
+                    saved = state.load(self.name)  # still there when the site did not take it back
             self.loop = LoopState(saved)
         return True
 
@@ -119,7 +126,7 @@ class Builder:
         return answers[0]
 
     def _post_briefly(self, path, key, body, timeout):
-        return self._post(path, key, body, min(timeout, EXIT_SECONDS))
+        return self._post(path, key, body, min(timeout, 2))
 
     def _give_back(self):
         """Release the open lease and keep the progress. A submission without an answer keeps its lease to be resent."""
@@ -206,7 +213,8 @@ def opened(args, key, fleet_dir, held, handles):
 
     def stop(signum, _frame):
         terminated.append(signum)
-        raise KeyboardInterrupt  # the way out that Ctrl-C takes
+        if len(terminated) == 1:  # a repeat must not cut the way out short
+            raise KeyboardInterrupt  # the way out that Ctrl-C takes
 
     before = signal.signal(signal.SIGTERM, stop)
     try:
