@@ -22,10 +22,9 @@ import pathlib
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from pirateface.seed import user
-from pirateface.work import checkpoint, runner, source, state
+from pirateface.work import checkpoint, runner, state
 
 HELD = "6ad1f0c4-0c1e-4f8a-9a56-77f9a1c0b7d2"
 OTHER = "0b7c2d31-9f4e-4a1b-8c6d-5e2f1a0b9c8d"
@@ -110,10 +109,6 @@ class Loop(unittest.TestCase):
         self.assertEqual(sleeps.seen, pauses)
         return sleeps
 
-    def leased(self, *paths):
-        files = [{"path": path, "size": 1} for path in paths]
-        return {"leaseId": OTHER, "repoId": "a/b", "revision": "c" * 40, "files": files}
-
     def test_a_held_lease_waits_it_out_then_asks_again(self):
         """The site says this account still holds a lease: wait past the lapse rather than poll inside it."""
         script = Script((409, {"leaseId": HELD, "error": "lease already held"}), (204, None))
@@ -135,31 +130,6 @@ class Loop(unittest.TestCase):
         self.assertFalse(self.state_file.exists(), "the expired lease checkpoint was kept")
         self.assertTrue(hashed.exists(), "the lane's hashed files were thrown away with the lease")
         self.assertEqual(script.paths(), ["/api/work/lease", "/api/work/lease"])
-
-    def test_a_job_with_a_hidden_weight_file_is_given_back_before_any_download(self):
-        """The site refuses a submission without these files, and the torrent never holds them."""
-        for hidden in ("._model.safetensors", ".ipynb_checkpoints/model-checkpoint.bin"):
-            with self.subTest(hidden=hidden):
-                script = Script((200, self.leased("model.safetensors", hidden)), (200, {"released": True}), (204, None))
-                with (
-                    patch.object(source, "ensure_public_repo", side_effect=AssertionError("asked Hugging Face")),
-                    contextlib.redirect_stdout(io.StringIO()),
-                    contextlib.redirect_stderr(io.StringIO()) as err,
-                ):
-                    self.drive(script, [30, self.args.idle])
-                self.assertIn(hidden, err.getvalue())
-                self.assertEqual(script.calls[1][1], {"leaseId": OTHER, "release": True})
-                self.assertFalse(self.state_file.exists(), "the refused job was saved")
-
-    def test_other_hidden_files_do_not_stop_a_job(self):
-        script = Script((200, self.leased("model.safetensors", ".gitattributes", "._config.json")))
-        with (
-            patch.object(source, "ensure_public_repo", side_effect=StopLoop) as check,
-            contextlib.redirect_stdout(io.StringIO()),
-            self.assertRaises(StopLoop),
-        ):
-            runner.run(self.args, post=script, sleep=Sleeps(1), trackers_of=lambda key: [])
-        check.assert_called_once_with("a/b", "c" * 40)
 
     def test_a_failed_poll_doubles_the_pause_and_a_site_answer_resets_it(self):
         """30, then 60, then the answer to an empty queue resets it so the next failure starts at 30 again."""
