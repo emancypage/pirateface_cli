@@ -6,7 +6,7 @@ check-in and the row expired while seeding continued.
 
     uv run --frozen python -m unittest tests.fleet.test_heartbeat_survives -v
 
-The cases go through heartbeat.send and _RateSnapshot. The HTTP transport and the torrent
+The cases go through heartbeat.send and RateSnapshot. The HTTP transport and the torrent
 handles are stubs. What a mistake in this file costs: the board dropping a node that is
 still seeding, or one bad handle hiding the rates of every other torrent.
 """
@@ -15,7 +15,7 @@ import json
 import unittest
 from unittest import mock
 
-from pirateface.fleet import heartbeat, runner
+from pirateface.fleet import heartbeat, rates
 from pirateface.fleet.store import HeldFile
 
 
@@ -43,7 +43,7 @@ class _Answer:
 
 class _Status:
     upload_rate = 1000
-    download_rate = 0
+    download_rate = 400
 
 
 class _Files:
@@ -67,11 +67,15 @@ class _Good:
         return [100]
 
 
+class _BadStatus(_Status):
+    download_rate = 9999
+
+
 class _Short:
     """file_progress is shorter than the file index, so indexing it raises."""
 
     def status(self):
-        return _Status()
+        return _BadStatus()
 
     def torrent_file(self):
         return _Torrent()
@@ -109,13 +113,13 @@ class SnapshotSurvivesTests(unittest.TestCase):
     def test_one_unreadable_handle_leaves_the_other_in_the_snapshot(self):
         good = "a" * 40
         bad = "b" * 40
-        snap = runner._RateSnapshot({good: _Good(), bad: _Short()})
-        with mock.patch.object(runner, "_file_index", return_value=0):
-            rates, progress, download_bps, pending = snap([_entry(good, "good.bin"), _entry(bad, "bad.bin")])
-        self.assertEqual(rates[(good, "good.bin")], (1000, 0))
+        snap = rates.RateSnapshot({good: _Good(), bad: _Short()})
+        with mock.patch.object(rates, "_file_index", return_value=0):
+            file_rates, progress, download_bps, pending = snap([_entry(good, "good.bin"), _entry(bad, "bad.bin")])
+        self.assertEqual(file_rates[(good, "good.bin")], (1000, 0))
         self.assertEqual(progress[(good, "good.bin")], 1.0)
-        self.assertNotIn((bad, "bad.bin"), rates)
-        self.assertEqual(download_bps, 0)
+        self.assertNotIn((bad, "bad.bin"), file_rates)
+        self.assertEqual(download_bps, 400)
         self.assertEqual(pending, [])
 
 
