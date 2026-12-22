@@ -49,7 +49,7 @@ class Lane:
             self.bytes_done = self.bytes_total = 0
         if phase in ("idle", "listed", "pending"):
             self.retries = 0
-        if phase == "retrying":
+        if phase == "retrying" or (phase in ("refused", "unconfirmed") and delay is not None):
             self.retries += 1
         self.http_status = status
         self.phase = phase

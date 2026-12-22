@@ -206,7 +206,7 @@ def _process_job(
         print(f"    Not listed (unexpected 200 body): {answer!r}")
     else:
         print(f"    Not listed ({status}): {_said(answer, 'request failed')}")
-    return JobResult("refused", status) if refused else JobResult("unconfirmed")
+    return JobResult("refused", status) if refused else JobResult("unconfirmed", status)
 
 
 def _work_once(

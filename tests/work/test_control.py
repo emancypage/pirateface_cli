@@ -9,6 +9,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 from urllib.request import OpenerDirector
 
 from pirateface import cli
@@ -79,6 +80,12 @@ class WorkerStatus(unittest.TestCase):
             self.assertEqual(event, {"schema": 1, **row})
             self.assertNotIn("run_id", event)
             self.assertEqual((event["retries"], event["retry_seconds"]), (1, 30))
+            for phase, status, retries in (("refused", 422, 2), ("unconfirmed", 200, 3)):
+                worker.publish(phase, "org/model", delay=60, status=status)
+                event = json.loads(events.getvalue().splitlines()[-1])
+                self.assertEqual((event["phase"], event["http_status"], event["retries"]), (phase, status, retries))
+            worker.publish("listed", "org/model")
+            self.assertEqual(json.loads(events.getvalue().splitlines()[-1])["retries"], 0)
         with control.running("box") as other:
             other.publish("pending", "org/other")
             (named,) = self.status("--name", "box")
@@ -102,7 +109,7 @@ class WorkerStatus(unittest.TestCase):
                 self.assertNotEqual(caught.exception.code, 0)
         self.http.assert_not_called()
 
-    def run_job(self, complete, *flags, expected=0):
+    def run_job(self, complete, *flags, expected=0, visibility=None):
         job = {
             "leaseId": "private-lease",
             "repoId": "org/model",
@@ -126,6 +133,8 @@ class WorkerStatus(unittest.TestCase):
             elif "/api/torrents/" in url:
                 answer = {}  # no public listing to confirm an expired submission
             elif "/api/models/" in url or url.endswith("/api/trackers"):
+                if visibility is not None and "/api/models/" in url:
+                    raise visibility
                 answer = {}  # public repository and no extra trackers
             else:
                 self.fail(f"unexpected request: {url}")
@@ -135,12 +144,27 @@ class WorkerStatus(unittest.TestCase):
 
         self.http.side_effect = reply
         os.environ["PIRATEFACE_KEY"] = "pfct_private"
-        out, err = self.run_cli("--once", "-y", "--log-json", *flags, expected=expected)
+        if visibility is None:
+            out, err = self.run_cli("--once", "-y", "--log-json", *flags, expected=expected)
+        else:
+            out, err = io.StringIO(), io.StringIO()
+            argv = ["pf", "work", "--once", "-y", "--log-json", *flags]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                redirect_stdout(out),
+                redirect_stderr(err),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                cli.main()
+            self.assertNotEqual(raised.exception.code, 0)
+            self.exit_code = raised.exception.code
+            out, err = out.getvalue(), err.getvalue()
         self.assertIn("leased", err)
         events = [json.loads(line) for line in out.splitlines()]
         for event in events:
             self.assertEqual(event["schema"], 1)
-        self.assertEqual((events[-1]["bytes_done"], events[-1]["bytes_total"]), (4, 4))
+        if visibility is None:
+            self.assertEqual((events[-1]["bytes_done"], events[-1]["bytes_total"]), (4, 4))
         for secret in ("pfct_private", "private-lease", "private-message", "run_id"):
             self.assertNotIn(secret, out)
         return events, err
@@ -167,7 +191,8 @@ class WorkerStatus(unittest.TestCase):
         for reply, phase, status in (
             ((422, {"error": "private-message"}), "refused", 422),
             ((200, {"ok": False}), "refused", 200),
-            ((200, {}), "unconfirmed", None),
+            ((200, {}), "unconfirmed", 200),
+            ((200, {"ok": True, "status": "weird"}), "unconfirmed", 200),
             ((410, {}), "unconfirmed", None),
         ):
             with self.subTest(reply=reply):
@@ -177,4 +202,22 @@ class WorkerStatus(unittest.TestCase):
                 self.assertEqual(events[-1], {"schema": 1, **row})
                 self.assertEqual((row["phase"], row["http_status"]), (phase, status))
                 self.assertEqual((row["last_result"], row["last_repo"]), (phase, "org/model"))
-                self.assertIsNone(row["retry_seconds"])
+                self.assertEqual((row["retries"], row["retry_seconds"]), (0, None))
+
+    def test_unverifiable_hugging_face_repo_reports_the_http_status(self):
+        for code in (401, 404):
+            with self.subTest(code=code):
+                error = HTTPError("https://huggingface.co/api/models/org/model", code, "refused", {}, None)
+                events, _err = self.run_job((200, {}), expected=1, visibility=error)
+                self.assertEqual(
+                    (events[-1]["phase"], events[-1]["error"], events[-1]["http_status"]),
+                    ("failed", "unreachable", code),
+                )
+                self.assertIn(f"could not verify org/model is public (HTTP {code})", self.exit_code)
+        with self.subTest(timeout=True):
+            events, _err = self.run_job((200, {}), expected=1, visibility=TimeoutError("timed out"))
+            self.assertEqual(
+                (events[-1]["phase"], events[-1]["error"], events[-1]["http_status"]),
+                ("failed", "unreachable", None),
+            )
+            self.assertIn("could not verify org/model is public (timed out)", self.exit_code)
