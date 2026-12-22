@@ -451,13 +451,32 @@ def _main():
         help="build the next queued model, streamed from Hugging Face",
         description="Leases one queued model from Pirate Face, streams its files from Hugging Face through memory, "
         "builds the hybrid torrent and submits it. No model bytes are written to disk; a private checkpoint "
-        "stores hashes and progress so an interrupted run can resume. Loops until stopped (Ctrl-C).",
+        "stores hashes and progress so an interrupted run can resume. Loops until stopped (Ctrl-C). "
+        "With --seed --budget SIZE the files are also kept in the Smart Seeding directory and seeded.",
     )
     w.add_argument("--once", action="store_true", help="take one job and exit")
     w.add_argument(
         "--allowance",
         action="store_true",
         help="show whether this account can claim work right now and exit; no lease is taken, no worker starts",
+    )
+    w.add_argument(
+        "--seed",
+        action="store_true",
+        help="also keep the files of each model it builds and seed them while it runs; needs --budget",
+    )
+    w.add_argument(
+        "--budget",
+        type=_fleet_budget,
+        metavar="SIZE",
+        help="with --seed: disk space for the whole Smart Seeding directory, like 500G or 1.5T (binary units). "
+        "A model that does not fit is still built and submitted, but not kept",
+    )
+    w.add_argument(
+        "--dir",
+        metavar="PATH",
+        help="with --seed: the Smart Seeding directory, the same one pf smart-seed uses "
+        "(default: a fleet subdirectory of the CLI's cache directory)",
     )
     w.add_argument("--json", action="store_true", help="with --allowance: print the site's answer as JSON")
     w.add_argument(
@@ -619,6 +638,8 @@ def _main():
             from pirateface.work import allowance
 
             return allowance.run(args)
+        if args.seed != (args.budget is not None) or (args.dir and not args.seed):
+            sys.exit("error: --seed and --budget SIZE go together, and --dir needs both")
         from pirateface import work
 
         return work.run(args)

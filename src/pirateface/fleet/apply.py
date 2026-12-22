@@ -24,7 +24,7 @@ class Decision:
     skipped: list = field(default_factory=list)  # (repo_id, path or None, reason) files not fetched this cycle
 
 
-def decide(plan, held, budget_bytes, fleet_dir):
+def decide(plan, held, budget_bytes, fleet_dir, protected=()):
     """The fetch jobs and evictions this plan needs, in plan order (the plan's priority order).
 
         `held` is the manifest's entries with files that are gone already pruned. Bytes occupied by held
@@ -32,12 +32,12 @@ def decide(plan, held, budget_bytes, fleet_dir):
         is fetched only while the total stays within budget_bytes, evicting named held files first when the
         space is not there. A file too big for the budget is skipped without evicting anything for it. The plan's evict array is
     the set of eligible candidates, not a resolved drop list: only the least-priority candidates needed
-    to free the space are dropped, most-wanted held files never."""
+    to free the space are dropped, most-wanted held files never. `protected` infohashes are never evicted."""
     decision = Decision()
     # Partials are on disk but unusable: the plan must still ask the worker to fetch them.
     held_keys = {(entry.infohash, entry.path) for entry in held if not entry.partial}
     occupied = store.occupied_bytes(fleet_dir, held)
-    evict_pool = list(store.evictable(held, plan.evict))
+    evict_pool = [entry for entry in store.evictable(held, plan.evict) if entry.infohash not in protected]
     # The plan's evict list is a set of candidates, not a drop list: order it least priority first
     # (superseded files the plan no longer lists, then the last-ranked models), so the minimum needed
     # is dropped and the most-wanted held files survive.

@@ -128,8 +128,10 @@ def build(
     saved=None,
     lease=None,
     threads=1,
+    keep=None,
 ):
-    """Stream a job with piece checkpoints or file-boundary checkpoints."""
+    """Stream a job with piece checkpoints or file-boundary checkpoints. keep: a keep.Keeper that also writes the
+    files to disk (pf work --seed)."""
     job = {**job, "files": _portable(job["repoId"], kept_files(job["files"]))}
     if not job["files"]:
         raise WorkError(f"{job['repoId']}: every leased file is excluded from the torrent; nothing to build")
@@ -150,6 +152,8 @@ def build(
         checkpoint.save_files(job, plen, have_proofs, done, name)
     _keep_blocks(blocks, done, partial, name, plen)
     lease = _lease(key, job, total, name, lease)
+    if keep is not None:
+        keep.prepare(packing_name(repo, revision), files, done, partial)
     progress = ui.work_progress(total)
     rate_limiter = source.RateLimiter(max_download_rate) if max_download_rate is not None else None
     sums = {f["path"]: (f["sha256"], f["size"]) for f in done}
@@ -213,12 +217,18 @@ def build(
             repo, revision, path, on_read, on_end, rate_limiter, offset, sha, sizes[path], connections=connections
         )
 
+    def kept(path):
+        stream = opener(path)
+        if keep is not None:
+            stream.sink = keep.writer(path, stream.size, sizes[path])
+        return stream
+
     try:
         if done or partial:
             print(f"    resuming: {len(done)} of {len(files)} files already hashed")
             on_reuse(sum(f["size"] for f in done) + (partial["offset"] if partial else 0))
         finished = {f["path"]: (f["size"], *map(bytes.fromhex, f["hashes"])) for f in done}
-        sources = [(f["path"].split("/"), lambda f=f: opener(f["path"])) for f in files]
+        sources = [(f["path"].split("/"), lambda f=f: kept(f["path"])) for f in files]
         data, v1, _v2 = hybrid.build_from(
             packing_name(repo, revision),
             sources,

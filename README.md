@@ -59,6 +59,7 @@ pf seed --budget 200G       # download and seed the most-needed model files, in 
                             # (pf smart-seed --budget 200G is the same command)
 pf submit --repo org/model FOLDER  # package and submit a folder (--dry-run to preview; still writes the output folder)
 pf work                    # build torrents for queued model requests, streamed from Hugging Face
+pf work --seed --budget 500G  # also keep what it builds and seed it, within a disk budget
 pf work --hashing-threads 3  # stream and hash up to three files of the same model at once
 pf restore PATH            # upload .torrent files to fix a listing whose magnet stalls (prompts first; -y skips the prompt)
 pf index [--sync]          # the cached magnet index: what it holds, and mirror the newest build
@@ -84,6 +85,14 @@ The worker keeps sending renewal requests during submission and retry delays. If
 When `pf smart-seed` restarts, libtorrent first checks the completed torrents it re-adds. During this check, disk activity can be high even if nothing is uploading. On a large seed directory, allow the check to finish before treating the lack of uploads as a stall.
 
 Run `pf <command> --help` for every flag.
+
+## Seeding what you build
+
+`pf work --seed --budget 500G` keeps the files of each model it builds and seeds them while the next one is built. They go into the Smart Seeding directory (`--dir PATH` to choose it). To seed them again, restart the command, or stop it and run `pf smart-seed` on the same `--dir`.
+
+- `--budget` covers everything in the directory, including unfinished files. A model that does not fit is still built and submitted, but not kept.
+- Models built here are never removed, because yours may be the only copy. To free space, stop the command and delete a model's folder.
+- Do not run pf 0.3.7 or older on the same directory: it ignores the lock that keeps two commands from using it at once.
 
 ## Live Smart Seeding statistics
 

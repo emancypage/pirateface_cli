@@ -229,6 +229,7 @@ class Stream:
     ):
         self.url, self.headers, self.path, self.on_read, self.on_end = url, headers, path, on_read, on_end
         self.rate_limiter = rate_limiter
+        self.sink = None  # set by pf work --seed: also gets every byte read() returns, in order
         self.sha, self.size, self.ended = sha or hashlib.sha256(), offset, False
         self.expected = expected_size
         self._stop = threading.Event()
@@ -246,6 +247,8 @@ class Stream:
     def __exit__(self, *exc):
         self._stop.set()
         self._pool.shutdown(wait=False, cancel_futures=True)
+        if self.sink is not None:
+            self.sink.close()
 
     def _pause(self, seconds):
         if self._stop.wait(seconds):
@@ -342,6 +345,8 @@ class Stream:
         if buf:
             self.size += len(buf)
             self.sha.update(buf)
+            if self.sink is not None:
+                self.sink.write(buf)
             self.on_read(len(buf))
         elif not self.ended:
             self._finish()

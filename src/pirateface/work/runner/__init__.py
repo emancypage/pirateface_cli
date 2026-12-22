@@ -1,5 +1,6 @@
 """pf work: the loop. Takes a job, builds it, submits it; --once takes one job and exits."""
 
+import contextlib
 import random
 import sys
 import time
@@ -77,10 +78,15 @@ def _spread(seconds):
     return max(1, round(seconds * random.uniform(1 - JITTER, 1 + JITTER)))
 
 
-def _consent():
+def _consent(seeding=False):
+    kept = (
+        "through memory and kept in the Smart Seeding directory within --budget"
+        if seeding
+        else "through memory; no model bytes are written to disk"
+    )
     print(f"""
 ==> pf work: you build the torrent for one queued model at a time. Its files are streamed from
-    Hugging Face through memory; no model bytes are written to disk. Their hashes and progress are saved
+    Hugging Face {kept}. Their hashes and progress are saved
     in a private checkpoint so an interrupted run can resume. Parallel jobs and jobs without resumable
     hashing save progress at file boundaries. Checkpoints have no size limit.
     Block proofs may also use a temporary file. The torrent is listed on Pirate Face under your
@@ -107,7 +113,7 @@ def run(args, *, post=None, sleep=None, trackers_of=None):
     user.YES = args.yes
     try:
         key = user.load_key()
-        _consent()
+        _consent(getattr(args, "seed", False))
     except user.SeedError as e:
         sys.exit(f"error: {e}")
     if args.clear_progress:
@@ -120,14 +126,25 @@ def run(args, *, post=None, sleep=None, trackers_of=None):
     max_bytes = None if args.max_size is None else args.max_size * 1024**3
     max_download_rate = None if args.max_download_rate is None else args.max_download_rate * 1_000_000
     try:
-        with state.lock(args.name):
-            return _run_locked(args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep, clock=clock)
+        with state.lock(args.name), _keeper(args) as keep:
+            return _run_locked(
+                args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep, clock=clock, keep=keep
+            )
     except state.CheckpointLocked:
         label = args.name or "default"
         sys.exit(f"error: worker {label} already has an active checkpoint lock; stop it or choose another --name")
 
 
-def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
+def _keeper(args):
+    """What keeps and seeds the built files with --seed, else None. Imported only then: it opens a libtorrent session."""
+    if not getattr(args, "seed", False):
+        return contextlib.nullcontext()
+    from pirateface.work import keep
+
+    return keep.opened(args)
+
+
+def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post, keep=None):
     """Run one poll and turn its result into the next typed verdict. Exits via sys.exit on the failure paths
     exactly as the loop always has; the loop owns the sleep and the print."""
     backoff = loop.backoff
@@ -143,6 +160,7 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
                 args.connections,
                 threads=args.hashing_threads,
                 post=post,
+                keep=keep,
             )
             if listed is None:
                 # The site answered, so the site is not unreachable: this saved lease cannot be kept
@@ -159,6 +177,7 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
                 args.connections,
                 threads=args.hashing_threads,
                 post=post,
+                keep=keep,
             )
     except LeaseHeld as e:
         if args.once:
@@ -249,25 +268,29 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
     return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))
 
 
-def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post, sleep, clock):
+def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post, sleep, clock, keep=None):
     from pirateface.work import drain
 
     try:
         with drain.running(args.name) as requested:
             idle = partial(drain.wait, requested=requested) if sleep is None else sleep
             retry = time.sleep if sleep is None else sleep
-            return _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested, clock)
+            return _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested, clock, keep)
     except OSError as e:
         sys.exit(f"error: {e}")
 
 
-def _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested, clock):
+def _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested, clock, keep):
     loop = LoopState(pending=state.load(args.name))
     while True:
         if not loop.pending and requested():
             print("Drained. No new job will be claimed.")
             return 0
-        outcome = _step(args, loop, key, trackers, max_bytes, max_download_rate, post=post)
+        try:
+            outcome = _step(args, loop, key, trackers, max_bytes, max_download_rate, post=post, keep=keep)
+        finally:
+            if keep is not None:
+                keep.tidy()
         sleep = retry if outcome.state.pending else idle
         if outcome.message:
             print(outcome.message, file=sys.stderr if outcome.stderr else None)
