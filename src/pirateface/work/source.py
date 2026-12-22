@@ -187,12 +187,16 @@ def _direct(url, resp, headers):
 
 
 def _discover(url, headers, path, offset, expected_size, pause):
-    """(direct CDN URL and headers, file length) from a probe request for the first span."""
+    """(direct CDN URL and headers, file length, the open response for the first span), from the request for that
+    span. There is no response when nothing is left to request."""
     if expected_size is not None and offset >= expected_size:
-        return (url, headers), expected_size
+        return (url, headers), expected_size, None
     resp, length = _open(url, headers, path, offset, offset + SPAN - 1, TIMEOUT, pause)
-    resp.close()
-    return _direct(url, resp, headers), length
+    direct = _direct(url, resp, headers)
+    if direct[0] != url:
+        # The wait for Hugging Face needed TIMEOUT; this body is a CDN read and gets the CDN stall timeout.
+        resp.fp.raw._sock.settimeout(CDN_TIMEOUT)
+    return direct, length, resp
 
 
 def _span_ranges(offset, length):
@@ -213,7 +217,8 @@ class Stream:
     """One file. read(n) returns exactly n bytes until the end (the builder hashes each read as one
     16 KiB leaf), hashes what it returns, and reports the total when it ends. connections threads fetch it as
     SPAN-sized HTTP Range requests from the CDN link the first request was redirected to, up to connections
-    spans ahead of read(). A connection that drops part way is reopened where it stopped."""
+    spans ahead of read(). The first request's body is the first span. A connection that drops part way is
+    reopened where it stopped."""
 
     def __init__(
         self,
@@ -234,11 +239,17 @@ class Stream:
         self.sha, self.size, self.ended = sha or hashlib.sha256(), offset, False
         self.expected = expected_size
         self._stop = threading.Event()
-        self._direct, self.length = _discover(url, headers, path, offset, expected_size, self._pause)
-        self._spans = _span_ranges(offset, self.length)
-        self._pool = concurrent.futures.ThreadPoolExecutor(connections, thread_name_prefix="pf-fetch")
-        self._ahead = collections.deque()
-        for _ in range(connections):
+        self._direct, self.length, first = _discover(url, headers, path, offset, expected_size, self._pause)
+        try:
+            self._spans = _span_ranges(offset, self.length)
+            self._pool = concurrent.futures.ThreadPoolExecutor(connections, thread_name_prefix="pf-fetch")
+            self._ahead = collections.deque()
+            self._submit(first)
+        except BaseException:
+            if first is not None:
+                first.close()
+            raise
+        for _ in range(connections - 1):
             self._submit()
         self._chunk, self._at, self._error = b"", 0, None
 
@@ -255,10 +266,13 @@ class Stream:
         if self._stop.wait(seconds):
             raise _Stopped
 
-    def _submit(self):
+    def _submit(self, resp=None):
         span = next(self._spans, None)
         if span is not None:
-            self._ahead.append(self._pool.submit(self._fetch, *span))
+            future = self._pool.submit(self._fetch, *span, resp)
+            if resp is not None:
+                future.add_done_callback(lambda _: resp.close())  # a cancelled fetch never runs to close it
+            self._ahead.append(future)
 
     def _connect(self, start, end):
         """A response for bytes start..end, from the CDN link while it lasts."""
@@ -270,10 +284,10 @@ class Stream:
         self._direct = _direct(self.url, resp, self.headers)
         return resp
 
-    def _fetch(self, start, end):
-        """Bytes start..end of the file, read in place into an anonymous map (only written pages are resident).
-        A connection that drops is reopened where it stopped."""
-        buf, filled, drops, resp = _anonymous_map(end - start + 1), 0, 0, None
+    def _fetch(self, start, end, resp):
+        """Bytes start..end of the file, read in place into an anonymous map (only written pages are resident),
+        from resp if it is already serving them. A connection that drops is reopened where it stopped."""
+        buf, filled, drops = _anonymous_map(end - start + 1), 0, 0
         try:
             with memoryview(buf) as view:
                 while filled < len(buf):

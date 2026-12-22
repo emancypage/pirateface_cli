@@ -29,7 +29,7 @@ class Failing:
 class SpanGivesUp(unittest.TestCase):
     def read_with(self, error):
         with (
-            mock.patch.object(source, "_discover", return_value=(("http://x/f", {}), 1000)),
+            mock.patch.object(source, "_discover", return_value=(("http://x/f", {}), 1000, None)),
             mock.patch.object(source.Stream, "_connect", return_value=Failing(error)),
             mock.patch.object(source, "_backoff", return_value=0.0),
         ):
@@ -59,7 +59,7 @@ class SpanGivesUp(unittest.TestCase):
             return response
 
         with (
-            mock.patch.object(source, "_discover", return_value=(("http://x/f", {}), 1000)),
+            mock.patch.object(source, "_discover", return_value=(("http://x/f", {}), 1000, None)),
             mock.patch.object(source.Stream, "_connect", side_effect=cut_short),
             mock.patch.object(source, "_backoff", return_value=0.0),
         ):

@@ -146,8 +146,8 @@ class ParallelWork(unittest.TestCase):
 
     def test_each_stream_uses_the_configured_hub_token(self):
         self.build("auth", 3)
-        # Each file issues a range-discovery request plus a fetch request.
-        self.assertEqual(self.open.call_count, 2 * len(self.data))
+        # A file that fits one span needs one request.
+        self.assertEqual(self.open.call_count, len(self.data))
         for call in self.open.call_args_list:
             self.assertEqual(call.args[1].get("Authorization"), "Bearer test-token")
 
