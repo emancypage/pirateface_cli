@@ -84,10 +84,11 @@ class SeedWhatIsBuilt(unittest.TestCase):
         args.seed, args.budget, args.dir = seed, budget, str(self.fleet)
         return runner.run(args, trackers_of=lambda key: ["https://t.invalid/a"])
 
-    def smart_seed(self, *plans, budget=100 * MIB, build=True):
+    def smart_seed(self, *plans, budget=100 * MIB, build=True, max_size=None):
         """pf smart-seed through these plans, one turn of building after each, then Ctrl-C."""
         self.repo = "org/model"
         args = SimpleNamespace(budget=budget, dir=str(self.fleet), build=build, max_down=None, max_up=None)
+        args.max_size = max_size
         args.stats_dir, args.unrecorded, args.name = None, "delete", None
         # The first answer is applied twice: at the start, and again when the next one is asked for.
         with (
@@ -198,14 +199,35 @@ class SeedWhatIsBuilt(unittest.TestCase):
         held.save()
         small = PlanModel("org/new", "f" * 40, "", (PlanFile("x", "", MIB, 0, 9),))
         plan = Plan(MIB, MIB, (small,), tuple(entry.infohash for entry in held.entries))
+        built = 0
         for budget in (20 * MIB, 26 * MIB):  # full, and with room for the small file or a build but not for both
             with self.subTest(budget=budget):
                 fetched = self.enterContext(patch.object(fleet, "_fetch"))
                 evicted = self.enterContext(patch.object(fleet, "_evict"))
                 self.smart_seed(plan if budget > 20 * MIB else Plan(MIB, 0, (), plan.evict), budget=budget)
                 self.assertEqual((fetched.call_count, evicted.call_count), (0, 0))
-                self.assertEqual(len(self.submitted), int(budget > 20 * MIB))
+                built += 1  # without room it is built all the same, and not kept
+                self.assertEqual(len(self.submitted), built)
+                self.assertEqual(len(list(self.fleet.rglob("*.torrent"))), int(budget > 20 * MIB))
         self.assertTrue(all(store.file_path(self.fleet, entry).is_file() for entry in held.entries))
+
+    def test_without_a_fitting_job_a_bigger_one_is_built_and_not_kept(self):
+        answer = self.site
+
+        def only_big(path, key, body, timeout=120):
+            result = answer(path, key, body, timeout)
+            fits = "leaseId" in body or body.get("maxBytes", 1 << 40) >= 1 << 30
+            return result if fits else (204, None)
+
+        for max_size, limit in ((None, None), (1, 1 << 30)):
+            with self.subTest(max_size=max_size), patch.object(site, "request", only_big):
+                self.asked, before = [], len(self.submitted)
+                budget = 17 * MIB  # a quarter of it is just more than a .torrent may take
+                self.smart_seed(Plan(MIB, 0, (), ()), budget=budget, max_size=max_size)
+                polls = [body.get("maxBytes") for body in self.asked if "leaseId" not in body]
+                self.assertEqual(polls, [budget // 4 - builder.api.MAX_TORRENT_BYTES, limit])
+                self.assertEqual(len(self.submitted), before + 1)
+                self.assertEqual([path for path in self.fleet.rglob("*") if path.stat().st_size > MIB // 4], [])
 
     def test_ctrl_c_during_a_build_gives_the_lease_back_and_keeps_the_progress(self):
         with patch.object(source, "_open", side_effect=KeyboardInterrupt):

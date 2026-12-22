@@ -342,11 +342,14 @@ def _handle_unrecorded(fleet_dir, held, mode, lane=None):
             )
             return
         mode = "keep" if answer.strip().lower() in ("n", "no") else "delete"
-    if mode == "delete" and any(fleet_dir.glob(f"{STAGE}/*/files/*.torrent")):
-        print(
-            "[pirateface] smart-seed: kept them; pf work --seed or --build has a submitted model to move in. "
-            "Run it once first"
-        )
+    if mode == "delete" and (left := {path.parts[-3] for path in fleet_dir.glob(f"{STAGE}/*/files/*.torrent")}):
+        for folder in sorted(left):
+            worker = folder.removeprefix("work").removeprefix("-")
+            command = f"pf seed --build --name {worker}" if worker else "pf work --seed"
+            print(
+                "[pirateface] smart-seed: kept them; a submitted model still has to be moved in. "
+                f"Run it once first: {command} --budget SIZE --dir {fleet_dir}"
+            )
         return
     if mode == "keep":
         print("[pirateface] smart-seed: kept them; they stay counted against the budget")

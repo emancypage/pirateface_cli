@@ -1,24 +1,31 @@
 """pf smart-seed --build: between two plan checks, take queued models one at a time with pf work's own step and keep
-them in the Smart Seeding directory. Everything runs on the plan loop's thread, so only one thread changes the store."""
+them in the Smart Seeding directory while there is room. Without room a model is built and submitted all the same, and
+none of its files are written to disk. Everything runs on the plan loop's thread, so only one thread changes the store."""
 
 import contextlib
 import hashlib
 import math
+import os
+import signal
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
+from pirateface import ui
 from pirateface.client import api
 from pirateface.config import API
 from pirateface.fleet import store
 from pirateface.fleet.node import node_id
-from pirateface.work import checkpoint, control, drain, keep, site, state
+from pirateface.work import control, drain, keep, site, state
 from pirateface.work.renewal import submission_wait
 from pirateface.work.runner import LoopState, _spread, _step
 from pirateface.work.runner.jobs import _release
 
 BUILD_SHARE = 0.25  # the most of --budget that built models may take: they are never removed automatically
-HOLD_SECONDS = 2 * 3600  # how long downloads leave that share free after the last listed model
+HOLD_SECONDS = 2 * 3600  # how long downloads leave that share free after the last model that was kept
+DEFAULT_MAX_BYTES = 500 << 30  # the site's own limit for a job when the request names none
+EXIT_SECONDS = 4  # the most one try to give a lease back may take: docker stop kills after 10
 
 
 def _lane(args, fleet_dir):
@@ -26,11 +33,33 @@ def _lane(args, fleet_dir):
     return args.name or "seed-" + hashlib.sha256(node_id(fleet_dir).encode()).hexdigest()[:8]
 
 
+class _Keeper(keep.Keeper):
+    """Keeps a job's files only within the share of the budget that built models may take."""
+
+    def space(self):
+        """(bytes this lane has staged, bytes the next job may take including those)."""
+        self.finish()
+        if self._submitted():  # it could not be moved in, so another job could not be kept
+            return 0, 0
+        staged, free, disk = self.room()
+        folders = [store.torrent_dir(self.fleet_dir, ih) for ih in store.built_here(self.fleet_dir, self.held.entries)]
+        folders.append(self.fleet_dir / store.STAGE)
+        files = [path for folder in folders for path in folder.rglob("*") if path.is_file()]
+        share = int(self.budget * BUILD_SHARE) - sum(map(store.allocated_bytes, files))
+        return staged, min(share, free, disk) + staged
+
+    def _check_room(self, size):
+        need, space = size + api.MAX_TORRENT_BYTES, max(self.space()[1], 0)
+        if need > space:
+            self.give_up(f"it needs {ui.gb(need)} and built models have {ui.gb(space)} left")
+
+
 class Builder:
     def __init__(self, args, key, fleet_dir, held, handles):
         self.key, self.name = key, _lane(args, fleet_dir)
-        self.keeper = keep.Keeper(fleet_dir, held, args.budget, self.name)
+        self.keeper = _Keeper(fleet_dir, held, args.budget, self.name)
         self.keeper.handles = handles
+        self.max_size = None if args.max_size is None else args.max_size * 1024**3  # 0: any size
         self.max_rate = args.max_down  # already in bytes per second
         self.options = SimpleNamespace(name=self.name, once=False, idle=300, connections=4, hashing_threads=1)
         self.claims = contextlib.ExitStack()
@@ -59,43 +88,51 @@ class Builder:
         if self.loop is None:
             saved = state.load(self.name)
             self.leased = saved["job"] if saved else self.leased
-            if not (saved and saved.get("submission")) and not self.keeper.stage.exists():
-                checkpoint.clear_files(self.name)  # hashes of files that are not here: such a job could not be kept
             self.loop = LoopState(saved)
         return True
 
     def _post(self, path, key, body, timeout=120):
         """site.request, noting which lease is open."""
+        if path == "/api/work/lease" and "leaseId" not in body:
+            return self._ask(path, key, body, timeout)
         status, answer = site.request(path, key, body, timeout)
-        if path == "/api/work/complete" or body.get("release"):
-            self.leased = None if status else self.leased
-        elif status == 200 and "leaseId" not in body:
-            self.leased = answer
+        if (path == "/api/work/complete" or body.get("release")) and not site.transient(status):
+            self.leased = None
         return status, answer
+
+    def _ask(self, *request):
+        """Ask for a job. A stop meanwhile still waits briefly for the answer: only it names the lease to give back."""
+
+        def ask():
+            answers.append(site.request(*request))
+            if answers[0][0] == 200:
+                self.leased = answers[0][1]
+
+        answers = []
+        asking = threading.Thread(target=ask, daemon=True)
+        asking.start()
+        try:
+            asking.join()
+        except KeyboardInterrupt:
+            asking.join(EXIT_SECONDS)
+            raise
+        return answers[0]
+
+    def _post_briefly(self, path, key, body, timeout):
+        return self._post(path, key, body, min(timeout, EXIT_SECONDS))
 
     def _give_back(self):
         """Release the open lease and keep the progress. A submission without an answer keeps its lease to be resent."""
         with contextlib.suppress(OSError):
             saved = state.load(self.name)
             waiting = saved and saved.get("submission")
-            if self.leased and not waiting and _release(self.key, self.leased, post=self._post):
-                state.clear(self.name, files=False)
-
-    def _space(self):
-        """(bytes this lane has staged, bytes the next job may take including those)."""
-        self.keeper.finish()
-        if self.keeper._submitted():  # it could not be moved in, so another job could not be kept
-            return 0, 0
-        staged, free, disk = self.keeper.room()
-        root, entries = self.keeper.fleet_dir, self.keeper.held.entries
-        folders = [store.torrent_dir(root, infohash) for infohash in store.built_here(root, entries)]
-        files = [path for folder in [*folders, root / store.STAGE] for path in folder.rglob("*") if path.is_file()]
-        share = int(self.keeper.budget * BUILD_SHARE) - sum(map(store.allocated_bytes, files))
-        return staged, min(share, free, disk) + staged
+            for _ in range(2):  # once more when the site is briefly down, without holding up the exit
+                if self.leased and not waiting and _release(self.key, self.leased, post=self._post_briefly):
+                    state.clear(self.name, files=False)
 
     def reserve(self):
-        """Bytes new downloads must leave free for builds: none once no model was listed for a while."""
-        staged, space = self._space()
+        """Bytes new downloads must leave free for builds: none once no model was kept for a while."""
+        staged, space = self.keeper.space()
         return space - staged if time.monotonic() < self.hold_until and space > api.MAX_TORRENT_BYTES else 0
 
     def wait(self, seconds):
@@ -123,39 +160,38 @@ class Builder:
         submission whose lease must be renewed meanwhile)."""
         if not self._claim():
             return None, None
-        room = self._space()[1] - api.MAX_TORRENT_BYTES  # the .torrent is saved beside the files
         pending = self.loop.pending
-        submitted = pending and pending.get("submission")
-        if pending and not submitted and sum(f.get("size") or 0 for f in pending["job"]["files"]) > room:
-            self._give_back()
-            pending = None
         if not pending and self.requested():
             self._say("Drained. No new job will be claimed.")
             return None, None
-        if not pending and room <= 0:
-            self._say("[pirateface] smart-seed: no space left for built models; only downloading and seeding")
-            return None, None
-        try:
-            outcome = _step(
-                self.options,
-                LoopState(pending, self.loop.backoff),
-                self.key,
-                api.trackers(self.key),
-                None if submitted else room,
-                self.max_rate,
-                post=self._post,
-                keep=self.keeper,
-            )
-        finally:
-            self.keeper.tidy()
+        room = self.keeper.space()[1] - api.MAX_TORRENT_BYTES  # the .torrent is saved beside the files
+        limit = DEFAULT_MAX_BYTES if self.max_size is None else self.max_size or math.inf
+        outcome = None
+        if not pending and 0 < room < limit:
+            outcome = self._work(room)  # a job that can be kept comes first
+        if outcome is None or control.current.get().phase == "idle":
+            # A finished submission is only sent again, so no limit may drop it.
+            outcome = self._work(None if pending and pending.get("submission") else self.max_size)
         self.loop = outcome.state
         if outcome.message:
             self._say(outcome.message, sys.stderr if outcome.stderr else None)
         if outcome.sleep is None:
-            self.hold_until, self.said = time.monotonic() + HOLD_SECONDS, None
+            self.said = None
+            if self.keeper.keeping:
+                self.hold_until = time.monotonic() + HOLD_SECONDS
             return 0, None
         pause = _spread(outcome.sleep) if outcome.spread else outcome.sleep
         return pause, outcome.state.pending if outcome.renew_submission else None
+
+    def _work(self, max_bytes):
+        """One step of pf work, asking for a job of at most max_bytes."""
+        try:
+            trackers = api.trackers(self.key)
+            return _step(
+                self.options, self.loop, self.key, trackers, max_bytes, self.max_rate, post=self._post, keep=self.keeper
+            )
+        finally:
+            self.keeper.tidy()
 
 
 @contextlib.contextmanager
@@ -166,13 +202,25 @@ def opened(args, key, fleet_dir, held, handles):
         "[pirateface] smart-seed: --build is on: this node also builds queued models from Hugging Face and submits "
         f"them to Pirate Face under your account, as {builder.name}. Terms: {API}/terms#model-torrent-submissions"
     )
-    with builder.claims:
-        try:
-            builder._claim()
-            builder.keeper.adopt()
-        except OSError as e:
-            sys.exit(f"error: could not start building: {e}")
-        try:
-            yield builder
-        finally:
-            builder._give_back()
+    terminated = []
+
+    def stop(signum, _frame):
+        terminated.append(signum)
+        raise KeyboardInterrupt  # the way out that Ctrl-C takes
+
+    before = signal.signal(signal.SIGTERM, stop)
+    try:
+        with builder.claims:
+            try:
+                builder._claim()
+                builder.keeper.adopt()
+            except OSError as e:
+                sys.exit(f"error: could not start building: {e}")
+            try:
+                yield builder
+            finally:
+                builder._give_back()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+        if terminated:
+            os.kill(os.getpid(), signal.SIGTERM)  # end as a stopped process does without --build

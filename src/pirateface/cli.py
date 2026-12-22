@@ -112,7 +112,14 @@ def _add_smart_seed_options(fl, budget_required=True):
         "--build",
         action="store_true",
         help="also build queued models from Hugging Face, submit them under your account and seed them; needs your "
-        "Pirate Face key. They take at most a quarter of --budget and are never removed automatically",
+        "Pirate Face key. They take at most a quarter of --budget and are never removed automatically. A model that "
+        "does not fit is still built and submitted, but not kept",
+    )
+    fl.add_argument(
+        "--max-size",
+        type=_max_size,
+        metavar="GiB",
+        help="with --build: biggest model to build, in GiB; 0 means any size (default: the server's 500 GiB cap)",
     )
     fl.add_argument(
         "--dir",
@@ -600,13 +607,14 @@ def _main():
         elif (
             args.dir is not None
             or args.build
+            or args.max_size is not None
             or args.max_down is not None
             or args.max_up is not None
             or args.unrecorded is not None
             or args.stats_dir is not None
         ):
             sys.exit(
-                "error: --build, --dir, --max-down, --max-up, --stats-dir and --unrecorded require --budget: "
+                "error: --build, --dir, --max-down, --max-size, --max-up, --stats-dir and --unrecorded require --budget: "
                 "pf seed --budget SIZE activates Smart Seeding"
             )
 
@@ -672,6 +680,8 @@ def _main():
         return work.run(args)
 
     if args.cmd == "smart-seed":
+        if args.max_size is not None and not args.build:
+            sys.exit("error: --max-size requires --build")
         from pirateface import fleet
 
         return fleet.run(args)
