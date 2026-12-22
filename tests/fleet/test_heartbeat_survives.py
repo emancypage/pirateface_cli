@@ -43,7 +43,7 @@ class _Answer:
 
 class _Status:
     upload_rate = 1000
-    download_rate = 0
+    download_rate = 400
 
 
 class _Files:
@@ -67,11 +67,15 @@ class _Good:
         return [100]
 
 
+class _BadStatus(_Status):
+    download_rate = 9999
+
+
 class _Short:
     """file_progress is shorter than the file index, so indexing it raises."""
 
     def status(self):
-        return _Status()
+        return _BadStatus()
 
     def torrent_file(self):
         return _Torrent()
@@ -115,7 +119,7 @@ class SnapshotSurvivesTests(unittest.TestCase):
         self.assertEqual(rates[(good, "good.bin")], (1000, 0))
         self.assertEqual(progress[(good, "good.bin")], 1.0)
         self.assertNotIn((bad, "bad.bin"), rates)
-        self.assertEqual(download_bps, 0)
+        self.assertEqual(download_bps, 400)
         self.assertEqual(pending, [])
 
 

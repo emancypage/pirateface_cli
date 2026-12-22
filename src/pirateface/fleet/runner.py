@@ -109,7 +109,6 @@ class _RateSnapshot:
                         plan_files.append((plan_file, index))
                 if not held and not plan_files:
                     continue
-                total_download += down_total
                 listed = [(entry.path, index) for entry, index in held] + [(pf.path, i) for pf, i in plan_files]
                 base_up, extra_up = divmod(up_total, len(listed))
                 up_by_path = {}
@@ -127,20 +126,27 @@ class _RateSnapshot:
                     down_by_path[path] = base_down + (1 if j < extra_down else 0)
                 for k, (path, _i) in enumerate(listed):
                     up_by_path[path] = base_up + (1 if k < extra_up else 0)
+                handle_rates = {}
+                handle_progress = {}
+                handle_pending = []
                 for entry, _i in held:
                     key = (infohash, entry.path)
-                    rates[key] = (up_by_path[entry.path], down_by_path.get(entry.path, 0))
+                    handle_rates[key] = (up_by_path[entry.path], down_by_path.get(entry.path, 0))
                     # a held file the plan does not name is complete and still reports 1.0
-                    live_progress[key] = (
+                    handle_progress[key] = (
                         per_file_progress[entry.path] if entry.path in plan_paths.get(infohash, set()) else 1.0
                     )
                 for plan_file, _i in plan_files:
                     key = (infohash, plan_file.path)
-                    rates[key] = (up_by_path[plan_file.path], down_by_path.get(plan_file.path, 0))
-                    live_progress[key] = per_file_progress[plan_file.path]
-                    pending.append(
+                    handle_rates[key] = (up_by_path[plan_file.path], down_by_path.get(plan_file.path, 0))
+                    handle_progress[key] = per_file_progress[plan_file.path]
+                    handle_pending.append(
                         SimpleNamespace(path=plan_file.path, file_root=plan_file.file_root, infohash=infohash)
                     )
+                rates.update(handle_rates)
+                live_progress.update(handle_progress)
+                pending.extend(handle_pending)
+                total_download += down_total
             except Exception:  # noqa: S112 - one unreadable handle is absent; the beat still posts
                 continue
         return rates, live_progress, total_download, pending
