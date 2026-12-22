@@ -109,6 +109,12 @@ def _add_smart_seed_options(fl, budget_required=True):
         help=budget_help,
     )
     fl.add_argument(
+        "--build",
+        action="store_true",
+        help="also build queued models from Hugging Face, submit them under your account and seed them; needs your "
+        "Pirate Face key. They take at most a quarter of --budget and are never removed automatically",
+    )
+    fl.add_argument(
         "--dir",
         metavar="PATH",
         help="the Smart Seeding directory (default: a fleet subdirectory of the CLI's cache directory)",
@@ -593,13 +599,14 @@ def _main():
             args.cmd = "smart-seed"
         elif (
             args.dir is not None
+            or args.build
             or args.max_down is not None
             or args.max_up is not None
             or args.unrecorded is not None
             or args.stats_dir is not None
         ):
             sys.exit(
-                "error: --dir, --max-down, --max-up, --stats-dir and --unrecorded require --budget: "
+                "error: --build, --dir, --max-down, --max-up, --stats-dir and --unrecorded require --budget: "
                 "pf seed --budget SIZE activates Smart Seeding"
             )
 

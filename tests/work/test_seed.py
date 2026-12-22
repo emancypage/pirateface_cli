@@ -14,7 +14,8 @@ from unittest.mock import Mock, patch
 
 import libtorrent as lt
 
-from pirateface.fleet import heartbeat, store
+from pirateface.fleet import builder, heartbeat, store
+from pirateface.fleet import plan as smart_plan
 from pirateface.fleet import runner as fleet
 from pirateface.fleet.apply import decide
 from pirateface.fleet.plan import Plan, PlanFile, PlanModel
@@ -47,6 +48,7 @@ class SeedWhatIsBuilt(unittest.TestCase):
         self.enterContext(patch("pirateface.fleet.download.api.TRACKERS", ()))
         env = {"PIRATEFACE_KEY": "pfct_" + "0" * 32, "PF_NO_BLOCK_PROOFS": "1"}
         self.enterContext(patch.dict(os.environ, env))
+        self.asked = []  # the lease requests
         self.data = {"a": b"a" * 600001, "dir/b": b"b" * 32768, "empty": b""}
         self.offline, self.renewal, self.submitted, self.answer = (
             None,
@@ -59,6 +61,7 @@ class SeedWhatIsBuilt(unittest.TestCase):
         if path == "/api/work/complete":
             self.submitted.append(base64.b64decode(body["torrent"]))
             return self.answer
+        self.asked.append(body)
         if "leaseId" in body:
             return self.renewal, {"ok": True}
         files = [{"path": p, "size": len(d), "sha256": hashlib.sha256(d).hexdigest()} for p, d in self.data.items()]
@@ -80,6 +83,20 @@ class SeedWhatIsBuilt(unittest.TestCase):
         args.clear_progress, args.yes = False, True
         args.seed, args.budget, args.dir = seed, budget, str(self.fleet)
         return runner.run(args, trackers_of=lambda key: ["https://t.invalid/a"])
+
+    def smart_seed(self, *plans, budget=100 * MIB, build=True):
+        """pf smart-seed through these plans, one turn of building after each, then Ctrl-C."""
+        self.repo = "org/model"
+        args = SimpleNamespace(budget=budget, dir=str(self.fleet), build=build, max_down=None, max_up=None)
+        args.stats_dir, args.unrecorded, args.name = None, "delete", None
+        # The first answer is applied twice: at the start, and again when the next one is asked for.
+        with (
+            patch.object(smart_plan, "fetch", side_effect=[plans[0], *plans, KeyboardInterrupt]) as fetch,
+            patch.object(fleet, "POLL_SECONDS", 0.01),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            fleet.run(args)
+        self.assertEqual({call.args[0] for call in fetch.call_args_list}, {budget})
 
     def held(self):
         """{(repo, path): bytes on disk} of what the manifest names."""
@@ -156,6 +173,49 @@ class SeedWhatIsBuilt(unittest.TestCase):
         self.work("org/next")
         self.assertEqual(self.held(), self.expected())
         self.assertEqual(json.loads((self.fleet / "state.json").read_text())["entries"][0]["repo_id"], "org/model")
+
+    def test_smart_seed_builds_with_build_and_never_removes_it_without(self):
+        nothing = Plan(MIB, 0, (), ())
+        self.smart_seed(nothing, build=False)
+        self.assertEqual(self.asked, [])
+        self.smart_seed(nothing)
+        self.assertEqual(self.held(), self.expected())
+        self.assertRegex(self.asked[0]["name"], r"^seed-[0-9a-f]{8}$")
+        self.assertEqual(self.asked[0]["maxBytes"], 25 * MIB - builder.api.MAX_TORRENT_BYTES)
+        infohash = str(lt.torrent_info(self.submitted[0]).info_hashes().v1)
+        wanted = PlanModel("org/new", "f" * 40, "", (PlanFile("x", "", 100 * MIB, 0, 9),))
+        self.smart_seed(Plan(MIB, MIB, (wanted,), (infohash,)), build=False)
+        self.assertEqual(self.held(), self.expected())
+
+    def test_a_full_directory_loses_nothing_to_builds(self):
+        """Files that were downloaded fill the budget. The plan names all of them for eviction, and a new small file."""
+        held = store.Store(self.fleet)
+        for n in range(4):
+            entry = store.HeldFile("f", "", f"{n + 1}" * 40, "org/old", "old", 5 * MIB)
+            store.file_path(self.fleet, entry).parent.mkdir(parents=True)
+            store.file_path(self.fleet, entry).write_bytes(bytes(5 * MIB))
+            held.entries.append(entry)
+        held.save()
+        small = PlanModel("org/new", "f" * 40, "", (PlanFile("x", "", MIB, 0, 9),))
+        plan = Plan(MIB, MIB, (small,), tuple(entry.infohash for entry in held.entries))
+        for budget in (20 * MIB, 26 * MIB):  # full, and with room for the small file or a build but not for both
+            with self.subTest(budget=budget):
+                fetched = self.enterContext(patch.object(fleet, "_fetch"))
+                evicted = self.enterContext(patch.object(fleet, "_evict"))
+                self.smart_seed(plan if budget > 20 * MIB else Plan(MIB, 0, (), plan.evict), budget=budget)
+                self.assertEqual((fetched.call_count, evicted.call_count), (0, 0))
+                self.assertEqual(len(self.submitted), int(budget > 20 * MIB))
+        self.assertTrue(all(store.file_path(self.fleet, entry).is_file() for entry in held.entries))
+
+    def test_ctrl_c_during_a_build_gives_the_lease_back_and_keeps_the_progress(self):
+        with patch.object(source, "_open", side_effect=KeyboardInterrupt):
+            self.smart_seed(Plan(MIB, 0, (), ()))
+        self.assertTrue(self.asked[-1]["release"])
+        self.assertIsNone(state.load(self.asked[0]["name"]))
+
+    def test_build_needs_a_key(self):
+        with patch.object(fleet, "read_key", return_value=None), self.assertRaisesRegex(SystemExit, "--build needs"):
+            fleet.run(SimpleNamespace(max_down=None, max_up=None, build=True))
 
     def test_one_directory_takes_one_worker_and_no_smart_seed_beside_it(self):
         self.fleet.mkdir()

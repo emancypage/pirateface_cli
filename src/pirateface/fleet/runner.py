@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import libtorrent as lt
 
 from pirateface import config, ui
+from pirateface._internal.key import KEY_FILE, read_key
 from pirateface.client.files import Unsafe, _file_index, _relative, files_in
 from pirateface.client.torrent.session import _get_session
 from pirateface.fleet import apply, heartbeat, plan
@@ -156,16 +157,34 @@ def run(args):
         config.SWARM_DOWNLOAD_RATE = args.max_down
     if args.max_up is not None:
         config.SWARM_UPLOAD_RATE = args.max_up
+    if args.build and not read_key():
+        sys.exit(
+            f"error: --build needs your Pirate Face key: get it from {config.API}/settings, then set PIRATEFACE_KEY "
+            f"or save it in {KEY_FILE}"
+        )
     fleet_dir = fleet_dir_of(args)
     try:
         fleet_dir.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         sys.exit(f"error: could not use the Smart Seeding directory {fleet_dir}: {e}")
     try:
-        with lock(fleet_dir):
+        with lock(fleet_dir, exclusive=args.build):
             _run_locked(args, fleet_dir)
     except DirectoryBusy as e:
         sys.exit(f"error: {e}")
+    except OSError as e:
+        if not args.build:
+            raise
+        sys.exit(f"error: could not use the Smart Seeding directory {fleet_dir}: {e}")
+
+
+def _builder(args, fleet_dir, held, handles):
+    """What builds queued models with --build, else None. Imported only then: it imports this module."""
+    if not args.build:
+        return contextlib.nullcontext()
+    from pirateface.fleet import builder
+
+    return builder.opened(args, read_key(), fleet_dir, held, handles)
 
 
 def _run_locked(args, fleet_dir):
@@ -177,15 +196,15 @@ def _run_locked(args, fleet_dir):
     node = node_id(fleet_dir)
     name = getattr(args, "name", None)
     handles = {}
-    with reporting(args.stats_dir, fleet_dir, handles) as stats:
+    with reporting(args.stats_dir, fleet_dir, handles) as stats, _builder(args, fleet_dir, held, handles) as builder:
         try:
-            _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask")
+            _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask", builder and builder.keeper.lane)
         except OSError as e:
             sys.exit(f"error: could not clean up the Smart Seeding directory {fleet_dir}: {e}")
-        _seed(args, fleet_dir, held, handles, stats, node, name)
+        _seed(args, fleet_dir, held, handles, stats, node, name, builder)
 
 
-def _seed(args, fleet_dir, held, handles, stats, node, name):
+def _seed(args, fleet_dir, held, handles, stats, node, name, builder):
     _resume_held(fleet_dir, held, handles)
     plan_box = {}
     live = _RateSnapshot(handles, plan_box)
@@ -203,14 +222,15 @@ def _seed(args, fleet_dir, held, handles, stats, node, name):
             ("holding", f"{len(held.entries)} files"),
         ]
     )
-    _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name)
+    _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name, builder)
 
 
-def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name):
+def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name, builder):
     backoff = BACKOFF_START
+    wait = builder.wait if builder else time.sleep
     while True:
         try:
-            _apply(args.budget, current, fleet_dir, held, handles, stats)
+            _apply(args.budget, current, fleet_dir, held, handles, stats, builder.reserve() if builder else 0)
             if stats:
                 stats.phase("refreshing")
             nxt = plan.fetch(args.budget, held.held_roots(), node, name)
@@ -221,7 +241,7 @@ def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, 
             )
             if stats:
                 stats.phase("retry", backoff)
-            time.sleep(backoff)
+            wait(backoff)
             backoff = min(backoff * 2, BACKOFF_CAP)
             continue
         except (OSError, RuntimeError) as e:
@@ -232,7 +252,7 @@ def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, 
             )
             if stats:
                 stats.phase("retry", backoff)
-            time.sleep(backoff)
+            wait(backoff)
             backoff = min(backoff * 2, BACKOFF_CAP)
             continue
         backoff = BACKOFF_START
@@ -242,15 +262,16 @@ def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, 
         delay = POLL_SECONDS * random.uniform(1 - JITTER, 1 + JITTER)
         if stats:
             stats.phase("waiting", delay)
-        time.sleep(delay)
+        wait(delay)
 
 
-def _apply(budget_bytes, current, fleet_dir, held, handles, stats=None):
+def _apply(budget_bytes, current, fleet_dir, held, handles, stats=None, reserve=0):
     """One plan applied: prune entries whose files are gone, evict only what frees space for named
     higher-priority files, fetch the missing files, and record what was placed."""
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
     _demote_unverified(fleet_dir, held, handles)
-    decision = apply.decide(current, held.entries, budget_bytes, fleet_dir, built_here(fleet_dir, held.entries))
+    built = built_here(fleet_dir, held.entries)
+    decision = apply.decide(current, held.entries, budget_bytes, fleet_dir, built, reserve)
     if stats:
         stats.begin_plan(len(decision.skipped))
     for entry in decision.evictions:
@@ -281,13 +302,13 @@ def _ask(prompt, timeout):
     return box.get("answer")
 
 
-def _handle_unrecorded(fleet_dir, held, mode):
+def _handle_unrecorded(fleet_dir, held, mode, lane=None):
     """Files in the Smart Seeding directory that the manifest does not list (old-layout leftovers, fetches
     cut short before they were recorded). They always count against the budget; this decides whether they
     stay. mode "delete" removes them, "keep" leaves them for the operator to repair, and "ask" (the default)
     asks on a terminal -- Enter deletes -- and keeps them when there is no terminal, or no answer within
-    ASK_SECONDS, so an unattended start never deletes anything."""
-    found = unrecorded(fleet_dir, held.entries)
+    ASK_SECONDS, so an unattended start never deletes anything. lane: this run's own unfinished build, not listed."""
+    found = [path for path in unrecorded(fleet_dir, held.entries) if not (lane and path.is_relative_to(lane))]
     if not found:
         return
     total = sum(allocated_bytes(path) for path in found)
@@ -322,7 +343,10 @@ def _handle_unrecorded(fleet_dir, held, mode):
             return
         mode = "keep" if answer.strip().lower() in ("n", "no") else "delete"
     if mode == "delete" and any(fleet_dir.glob(f"{STAGE}/*/files/*.torrent")):
-        print("[pirateface] smart-seed: kept them; pf work --seed has a submitted model to move in. Run it once first")
+        print(
+            "[pirateface] smart-seed: kept them; pf work --seed or --build has a submitted model to move in. "
+            "Run it once first"
+        )
         return
     if mode == "keep":
         print("[pirateface] smart-seed: kept them; they stay counted against the budget")
