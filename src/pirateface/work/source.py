@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from pirateface._internal.http import SAME_HOST_AUTH
+from pirateface._internal.http import SAME_HOST_AUTH, retryable_status
 from pirateface._internal.http import open_request as _http_open_request
 from pirateface._internal.http import request_json as _http_request_json
 from pirateface._internal.http import user_agent as _user_agent
@@ -35,7 +35,7 @@ SPAN = 32 << 20
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 
 
-def ensure_public_repo(repo, revision):
+def _check_public(repo, revision):
     """Refuse a gated or private repo before any file bytes are downloaded.
 
     The check is unauthenticated on purpose: the worker's HF_TOKEN must never decide whether a repo
@@ -61,6 +61,20 @@ def ensure_public_repo(repo, revision):
         raise WorkUnreachable(f"could not verify {repo} is public (unexpected body); refusing to stream unverified")
     if data.get("gated") or data.get("private"):
         raise WorkError(f"{repo} is gated or private; refusing to stream it")
+
+
+def ensure_public_repo(repo, revision):
+    """_check_public(), tried up to ATTEMPTS times when the failure is temporary."""
+    deadline = time.monotonic() + ATTEMPTS * TIMEOUT  # nothing renews the lease during this check
+    for attempt in range(ATTEMPTS):
+        try:
+            return _check_public(repo, revision)
+        except WorkUnreachable as e:
+            delay = _wait(e.__cause__, attempt)
+            refused = e.status and not retryable_status(e.status)
+            if refused or attempt == ATTEMPTS - 1 or time.monotonic() + delay > deadline:
+                raise
+        time.sleep(delay)
 
 
 class RateLimiter:
